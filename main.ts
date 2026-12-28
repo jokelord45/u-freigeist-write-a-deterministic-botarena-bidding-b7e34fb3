@@ -1,60 +1,82 @@
-// Strategy note (deterministic, no randomness, no clock):
-// Capacity (24) is far scarcer than total demand over 30 orders, so the bot
-// is selective: it passes when no valid bid exists (size > capacity left, or
-// ceiling <= cost of 3/unit) and also passes on low surplus-per-unit orders
-// while many orders remain and capacity is tight, preserving capacity for
-// richer orders. The pass threshold falls to zero as the duel runs out, so
-// leftover capacity is spent rather than wasted. When it bids, it takes a
-// shaded share of the surplus (ceiling - cost): the share grows with
-// surplus-per-unit (rich orders are worth winning) and with capacity
-// scarcity (scarce capacity must earn more per unit), and is slightly lower
-// in seat 2, which must bid strictly below seat 1 to win a tie. The bid is
-// always a whole number in (cost, ceiling]. Tuned by simulating full duels
-// (both seatings) against cost+1, ceiling-shading (35/50/75%), ceiling,
-// selective and fixed-seed random baselines; see sim.mjs.
+// Deterministic BotArena bidding strategy.
+//
+// Note on how it chooses: cost is 3 points per capacity unit, so a bid
+// must lie in (3*size, ceiling] and the order must fit the capacity
+// left; otherwise pass. Capacity (24 units over 30 orders) is the scarce
+// resource, so early in a duel the bot only spends it on orders whose
+// surplus per unit (ceiling/size - 3) is decent, and it relaxes that bar
+// as the orders run out. When it bids it shades: it asks for cost plus a
+// share of the surplus, the share growing when capacity is scarce
+// relative to the orders left, and it bids one point keener from seat 2
+// because seat 1 wins equal bids. No randomness and no clock, so the
+// same input file always produces the same answer bytes.
 import { readdirSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
-const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const name = readdirSync(inDir).find((f) => f.endsWith(".in")) || readdirSync(inDir)[0];
-const text = readFileSync(join(inDir, name), "utf8");
-const nums = text.split(/\s+/).filter(Boolean).map(Number);
-const n = nums[0] || 0;
-const out: string[] = [];
+const COST_PER_UNIT = 3;
+const TOTAL_ORDERS = 30;
 
-const clamp = (x: number, lo: number, hi: number) => (x < lo ? lo : x > hi ? hi : x);
-
-for (let i = 0; i < n; i++) {
-  const order = nums[1 + i * 5];
-  const size = nums[2 + i * 5];
-  const ceiling = nums[3 + i * 5];
-  const capacity = nums[4 + i * 5];
-  const seat = nums[5 + i * 5];
-  const cost = 3 * size;
-  if (size > capacity || ceiling <= cost) {
-    out.push("pass");
-    continue;
-  }
-  const surplus = ceiling - cost;
-  const perUnit = surplus / size;
-  const remaining = 31 - order; // orders including this one
-  // Selectivity: high only when capacity is tight relative to orders left.
-  const threshold = 2.6 * clamp((remaining - capacity * 0.9) / 24, 0, 1);
-  if (perUnit < threshold) {
-    out.push("pass");
-    continue;
-  }
-  let share = 0.58 + Math.min(0.18, perUnit * 0.02);
-  share += 0.1 * clamp((remaining - 2 * capacity) / 30, -1, 1);
-  if (seat === 2) share -= 0.05;
-  share = clamp(share, 0.35, 0.82);
-  let bid = cost + Math.max(1, Math.round(share * surplus));
-  if (bid > ceiling) bid = ceiling;
-  out.push(String(bid));
+interface Moment {
+  order: number;
+  size: number;
+  ceiling: number;
+  capacity: number;
+  seat: number;
 }
 
-mkdirSync(outDir, { recursive: true });
-const outPath = join(outDir, name.replace(/\.in$/, ".out"));
-writeFileSync(outPath, out.length ? out.join("\n") + "\n" : "");
-chmodSync(outPath, 0o644);
+function decide(m: Moment): string {
+  const cost = COST_PER_UNIT * m.size;
+  if (m.size > m.capacity) return "pass";
+  if (m.ceiling <= cost) return "pass";
+
+  const ordersLeft = TOTAL_ORDERS - m.order + 1;
+  const surplusPerUnit = m.ceiling / m.size - COST_PER_UNIT;
+  // Revision 1: a fixed bar passed on too many mid-duel orders in the
+  // every-combination test (1920 bids of 2001 valid). Scale the bar by
+  // how tight capacity is against the orders left, so it only bites
+  // when capacity really is scarce, and vanishes late in the duel.
+  const tightness = Math.max(0, 1 - m.capacity / (2 * ordersLeft));
+  // Revision 2: never let selectivity waste capacity at the end — with
+  // five or fewer orders left, or capacity enough for every remaining
+  // order at average size, bid on anything valid.
+  const bar =
+    ordersLeft <= 5 || m.capacity >= 3 * ordersLeft
+      ? 0
+      : 1.6 * tightness * (ordersLeft / TOTAL_ORDERS);
+  if (surplusPerUnit < bar) return "pass";
+
+  // Shade: share of the surplus above cost, keener when capacity is
+  // plentiful relative to the orders left, greedier when it is scarce,
+  // and a little greedier still on rich orders worth winning.
+  const scarcity = ordersLeft / Math.max(1, m.capacity);
+  let share = 0.35 + 0.1 * Math.min(2, scarcity) + Math.min(0.12, surplusPerUnit * 0.02);
+  if (m.seat === 2) share -= 0.08;
+  let bid = cost + 1 + Math.floor((m.ceiling - cost - 1) * share);
+  if (bid <= cost) bid = cost + 1;
+  if (bid > m.ceiling) bid = m.ceiling;
+  return String(bid);
+}
+
+function main(): void {
+  const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  const name = readdirSync(inDir).find((f) => f.endsWith(".in"));
+  if (!name) throw new Error("no .in file in input dir");
+  const text = readFileSync(join(inDir, name), "utf8");
+  const lines = text.split("\n").filter((l) => l.trim().length > 0);
+  const n = Number(lines[0]);
+  const answers: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const [order, size, ceiling, capacity, seat] = lines[i + 1]
+      .trim()
+      .split(/\s+/)
+      .map(Number);
+    answers.push(decide({ order, size, ceiling, capacity, seat }));
+  }
+  mkdirSync(outDir, { recursive: true });
+  const outPath = join(outDir, name.replace(/\.in$/, ".out"));
+  writeFileSync(outPath, answers.join("\n") + "\n", "utf8");
+  chmodSync(outPath, 0o644);
+}
+
+main();
